@@ -242,6 +242,9 @@ class Cowboy_MCP_Security {
 
     /* ── Per-credential tool scoping ───────────────────────── */
 
+    /** Open to a Hub connection with the settings grant, and only to one, whatever its tool_scope says. */
+    private const SETTINGS_TOOLS = [ 'wp_get_mcp_settings', 'wp_update_mcp_settings' ];
+
     /**
      * The active credential's scope, or null when unscoped (full access).
      *
@@ -269,6 +272,9 @@ class Cowboy_MCP_Security {
      * that annotation is a security boundary, not advisory metadata.
      */
     public static function tool_in_scope( string $name, array $annotations = [] ): bool {
+        if ( self::is_settings_tool( $name ) ) {
+            return self::may_manage_settings();
+        }
         $scope = self::current_scope();
         if ( null === $scope ) {
             return true;
@@ -281,14 +287,43 @@ class Cowboy_MCP_Security {
         };
     }
 
+    /** Whether a tool is one of the two the settings grant opens. */
+    public static function is_settings_tool( string $name ): bool {
+        return in_array( $name, self::SETTINGS_TOOLS, true );
+    }
+
     /**
-     * Filter tool definition arrays down to the active credential's scope.
-     * Unscoped contexts get the input back untouched (no array copying).
+     * The calling connection's stored row, or null: a personal key, wp-admin and WP-CLI
+     * have none. Read on every call, so an edit applies to the next request.
      */
-    public static function filter_tools_to_scope( array $tools ): array {
-        if ( null === self::current_scope() ) {
-            return $tools;
+    private static function connection_row(): ?array {
+        $client_id = class_exists( 'Cowboy_MCP_Auth' ) ? ( Cowboy_MCP_Auth::$current_key_context['client_id'] ?? '' ) : '';
+        if ( ! is_string( $client_id ) || '' === $client_id || ! class_exists( 'Cowboy_MCP_OAuth' ) ) {
+            return null;
         }
+        $row = get_option( Cowboy_MCP_OAuth::CLIENTS_OPTION, [] )[ $client_id ] ?? null;
+        return is_array( $row ) ? $row : null;
+    }
+
+    /** The grant lives on a Hub connection's row. A scope string is never consulted. */
+    public static function may_manage_settings(): bool {
+        $row = self::connection_row();
+        return null !== $row && ! empty( $row['manage_settings'] )
+            && Cowboy_MCP_Hub::is_hub_row( $row, (string) Cowboy_MCP_Auth::$current_key_context['client_id'] );
+    }
+
+    /** The calling connection's own level: full, read_only or custom. Null when it has no row, or a row no one can read. */
+    public static function access_level(): ?string {
+        $row = self::connection_row();
+        if ( null === $row ) {
+            return null;
+        }
+        $mode = $row['tool_scope']['mode'] ?? 'full';
+        return in_array( $mode, [ 'full', 'read_only', 'custom' ], true ) ? $mode : null;
+    }
+
+    /** Filter tool definition arrays down to the active credential's scope. */
+    public static function filter_tools_to_scope( array $tools ): array {
         return array_values( array_filter(
             $tools,
             fn( $t ) => self::tool_in_scope( $t['name'] ?? '', $t['annotations'] ?? [] )
@@ -1326,13 +1361,24 @@ class Cowboy_MCP_Security {
         $noun = isset( $positionals[0] ) ? strtolower( $positionals[0] ) : '';
         if ( 'option' === $noun || 'transient' === $noun ) {
             $verb           = isset( $positionals[1] ) ? strtolower( $positionals[1] ) : '';
-            $name           = isset( $positionals[2] ) ? strtolower( $positionals[2] ) : '';
-            // A non-ASCII name can collate onto one of ours (see is_plain_name()).
-            $own            = str_starts_with( $name, 'cowboy_mcp_' ) || (bool) preg_match( '/^(_site)?_transient_(timeout_)?cowboy_mcp_/', $name )
-                || ( '' !== $name && ! self::is_plain_name( $name ) );
+            // `option delete <key>...` deletes every name it is given, so each positional after
+            // the verb is a name; the other verbs take one name and then a value.
+            $names          = 'delete' === $verb ? array_slice( $positionals, 2 ) : array_slice( $positionals, 2, 1 );
+            $own            = false;
+            foreach ( $names as $raw_name ) {
+                // Trimmed the way core trims it: update_option(), add_option() and delete_option() all
+                // trim() the name, so ' cowboy_mcp_settings' (leading space) writes the real row.
+                $name = strtolower( trim( (string) $raw_name ) );
+                // A non-ASCII name can collate onto one of ours (see is_plain_name()).
+                if ( str_starts_with( $name, 'cowboy_mcp_' ) || preg_match( '/^(_site)?_transient_(timeout_)?cowboy_mcp_/', $name )
+                    || ( '' !== $name && ! self::is_plain_name( $name ) ) ) {
+                    $own = true;
+                    break;
+                }
+            }
             $is_write_verb  = in_array( $verb, [ 'update', 'delete', 'add', 'set' ], true ) && $own;
             // `option patch <action> <name> …` carries the name one slot later.
-            $patch_name     = isset( $positionals[3] ) ? (string) $positionals[3] : '';
+            $patch_name     = isset( $positionals[3] ) ? strtolower( trim( (string) $positionals[3] ) ) : '';
             $is_patch_touch = 'option' === $noun && $verb === 'patch'
                 && ( self::cli_tokens_contain( $t['tokens'], 'cowboy_mcp_' ) || ( '' !== $patch_name && ! self::is_plain_name( $patch_name ) ) );
             if ( $is_write_verb || $is_patch_touch ) {

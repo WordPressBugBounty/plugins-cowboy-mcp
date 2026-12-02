@@ -26,6 +26,7 @@ class Cowboy_MCP_Tools {
         'core/users.php',
         'core/media.php',
         'core/batch.php',
+        'core/mcp-settings.php',
         'core/rollback.php',
         'core/diagnostics.php',
         'core/posts.php',
@@ -99,6 +100,7 @@ class Cowboy_MCP_Tools {
         'wp_woo_delete_order'   => 'cowboy_mcp_woo_check_order_args',
         'wp_woo_create_refund'  => 'cowboy_mcp_woo_check_order_args',
         'wp_woo_add_order_note' => 'cowboy_mcp_woo_check_order_args',
+        'wp_update_mcp_settings' => 'cowboy_mcp_settings_check_args',
     ];
 
     /** Map from domain file path to category name. */
@@ -111,6 +113,7 @@ class Cowboy_MCP_Tools {
         'core/users.php'              => 'users',
         'core/media.php'              => 'media',
         'core/batch.php'              => 'batch',
+        'core/mcp-settings.php'       => 'settings',
         'core/rollback.php'           => 'rollback',
         'core/diagnostics.php'        => 'diagnostics',
         'core/posts.php'              => 'content',
@@ -144,10 +147,11 @@ class Cowboy_MCP_Tools {
         'options'        => 'update WordPress options (with sensitive-option blocklist)',
         'files'          => 'read, write, list, delete files in wp-content',
         'database'       => 'table list, health report, process list, check and repair tables',
-        'system'         => 'site info, WP-CLI, search-replace, site health',
+        'system'         => 'site info, server hints, WP-CLI, search-replace, site health',
         'users'          => 'list, read, create, update, and delete users, including role changes (with self-protection and privileged-role gating)',
         'media'          => 'list, upload, update, and delete media library attachments, including alt text',
         'batch'          => 'multi-tool sequencing, audit log retrieval',
+        'settings'       => "this site's Cowboy MCP guardrails, for a connection an administrator allowed to manage them",
         'rollback'       => 'undo changes from the journal, create/list/restore/delete database checkpoints',
         'diagnostics'    => 'error logs, HTTP requests, email testing, hooks, transients, REST routes, thumbnails, rewrite rules, site snapshots, connection self-test',
         'content'        => 'create, read, update, delete posts, pages, and custom post types',
@@ -193,6 +197,9 @@ class Cowboy_MCP_Tools {
 
     /** @var array|null Cached settings to avoid repeated get_option() calls. */
     private static ?array $settings_cache = null;
+
+    /** @var int Tool handlers on the call stack: above zero, a call_tool() is a nested dispatch. */
+    private static int $handler_depth = 0;
 
     /**
      * Get plugin settings, cached for the duration of the request.
@@ -296,6 +303,10 @@ class Cowboy_MCP_Tools {
                 'arguments' => $inner_args,
             ] );
             Cowboy_MCP_Audit_Log::set_result( $log_id, self::result_status( $result ) );
+            if ( is_wp_error( $result ) ) {
+                // Refused before the inner tool logged a row of its own (unknown tool, bad arguments): say why here.
+                Cowboy_MCP_Audit_Log::add_detail( $log_id, [ 'error' => $result->get_error_message() ] );
+            }
             return $result;
         }
 
@@ -306,11 +317,20 @@ class Cowboy_MCP_Tools {
             if ( is_wp_error( $result ) ) {
                 self::mcp_log( 'tool_error', [ 'tool' => 'cowboy_discover', 'error' => $result->get_error_message() ] );
                 Cowboy_MCP_Audit_Log::set_result( $log_id, 'error' );
+                Cowboy_MCP_Audit_Log::add_detail( $log_id, [ 'error' => $result->get_error_message() ] );
                 return $result;
             }
             Cowboy_MCP_Audit_Log::set_result( $log_id, 'success' );
             $text = wp_json_encode( $result, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES );
             return [ 'content' => [[ 'type' => 'text', 'text' => $text ]] ];
+        }
+
+        // The settings tools run only as the top-level call. This counts real dispatches, so
+        // it holds whatever carried the name: a batch, an ability, a cowboy_run inside either.
+        if ( Cowboy_MCP_Security::is_settings_tool( $name )
+            && ( self::$handler_depth > 0 || ( class_exists( 'Cowboy_MCP_Abilities' ) && Cowboy_MCP_Abilities::transport_active() ) ) ) {
+            self::mcp_log( 'tool_scope_denied', [ 'tool' => $name, 'scope_mode' => 'nested' ] );
+            return new WP_Error( 'tool_scope_denied', Cowboy_MCP_Hub::SETTINGS_REFUSED, [ 'code' => -32603 ] );
         }
 
         // Allowlist gate — the outer boundary for concrete tools, applied BEFORE
@@ -355,6 +375,9 @@ class Cowboy_MCP_Tools {
         if ( ! Cowboy_MCP_Security::tool_in_scope( $name, $scope_annotations ) ) {
             $scope_mode = Cowboy_MCP_Security::current_scope()['mode'] ?? 'custom';
             self::mcp_log( 'tool_scope_denied', [ 'tool' => $name, 'scope_mode' => $scope_mode ] );
+            if ( Cowboy_MCP_Security::is_settings_tool( $name ) ) {
+                return new WP_Error( 'tool_scope_denied', Cowboy_MCP_Hub::SETTINGS_REFUSED, [ 'code' => -32603 ] );
+            }
             if ( 'read_only' === $scope_mode ) {
                 $message = "This credential is read-only; {$name} is not a read-only tool.";
             } elseif ( 'drafts' === $scope_mode ) {
@@ -429,6 +452,14 @@ class Cowboy_MCP_Tools {
             return self::generate_dry_run_preview( $name, $args );
         }
 
+        // The site's dry-run default: only an explicit false runs a change. A batch goes on to
+        // its steps, and each step meets this same check, carrying the batch's explicit false
+        // unless it names its own dry_run.
+        if ( ! empty( $settings['dry_run_default'] ) && false !== ( $args['dry_run'] ?? null ) && 'wp_batch_execute' !== $name
+            && empty( self::$tool_map[ $name ]['annotations']['readOnlyHint'] ) ) {
+            return self::generate_dry_run_preview( $name, $args, true );
+        }
+
         // Safe mode: require confirmation for destructive operations.
         if ( ! empty( $settings['safe_mode'] ) ) {
             $annotations = self::$tool_map[ $name ]['annotations'] ?? [];
@@ -464,7 +495,12 @@ class Cowboy_MCP_Tools {
             : null;
 
         try {
-            $result = call_user_func( $handler, $args );
+            ++self::$handler_depth;
+            try {
+                $result = call_user_func( $handler, $args );
+            } finally {
+                --self::$handler_depth;
+            }
             if ( is_wp_error( $result ) ) {
                 if ( $capture !== null ) {
                     Cowboy_MCP_Rollback::discard( $capture );
@@ -501,8 +537,14 @@ class Cowboy_MCP_Tools {
             ];
 
             // Add structuredContent when tool has an outputSchema and result is structured data.
+            // MCP requires a JSON object here (the TypeScript SDK rejects anything else), so a list
+            // result is sent as text only and an empty array goes out as {}.
             if ( ! is_string( $result ) && ! empty( self::$tool_map[ $name ]['outputSchema'] ) ) {
-                $response['structuredContent'] = $result;
+                if ( [] === $result ) {
+                    $response['structuredContent'] = new stdClass();
+                } elseif ( is_object( $result ) || ( is_array( $result ) && array_keys( $result ) !== range( 0, count( $result ) - 1 ) ) ) {
+                    $response['structuredContent'] = $result;
+                }
             }
 
             Cowboy_MCP_Audit_Log::set_result( $log_id, 'success' );
@@ -516,6 +558,7 @@ class Cowboy_MCP_Tools {
             }
             self::mcp_log( 'tool_exception', [ 'tool' => $name, 'exception' => $e->getMessage() ] );
             Cowboy_MCP_Audit_Log::set_result( $log_id, 'exception' );
+            Cowboy_MCP_Audit_Log::add_detail( $log_id, [ 'exception' => $e->getMessage() ] );
             return [
                 'content' => [
                     [ 'type' => 'text', 'text' => 'Exception: ' . $e->getMessage() ],
@@ -617,7 +660,7 @@ class Cowboy_MCP_Tools {
     /**
      * Generate a dry-run preview for a tool call without executing.
      */
-    private static function generate_dry_run_preview( string $name, array $args ): array {
+    private static function generate_dry_run_preview( string $name, array $args, bool $by_default = false ): array {
         // Strip prefix to extract action and resource.
         $stripped = $name;
         foreach ( self::TOOL_PREFIXES as $prefix ) {
@@ -658,6 +701,13 @@ class Cowboy_MCP_Tools {
             'description' => $description,
             'parameters'  => $filtered_args,
         ];
+        if ( $by_default ) {
+            $preview['dry_run_default'] = 'This site previews changes by default. Nothing ran. Resend with dry_run: false to run it.';
+        }
+        // wp_update_mcp_settings: what would change. The arguments passed their check before this.
+        if ( $name === 'wp_update_mcp_settings' ) {
+            $preview = array_merge( $preview, cowboy_mcp_settings_plan( $filtered_args ) );
+        }
         // wp_search_replace scoped to one post: count the real matches in its
         // post_content. Global previews keep the generic echo.
         if ( $name === 'wp_search_replace' && array_key_exists( 'post_id', $filtered_args ) ) {
@@ -814,6 +864,7 @@ class Cowboy_MCP_Tools {
     private static function tool_error_result( string $name, WP_Error $error, ?int $log_id ): array {
         self::mcp_log( 'tool_error', [ 'tool' => $name, 'error' => $error->get_error_message() ] );
         Cowboy_MCP_Audit_Log::set_result( $log_id, 'error' );
+        Cowboy_MCP_Audit_Log::add_detail( $log_id, [ 'error' => $error->get_error_message() ] ); // the row the Logs tab shows
 
         // Enhanced error response with suggestions.
         $suggestion = $error->get_error_data()['suggestion']
@@ -850,7 +901,7 @@ class Cowboy_MCP_Tools {
             'tool_scope_denied' => 'This credential\'s scope does not allow the tool. A site administrator can widen the key\'s scope on the Cowboy MCP settings page.',
             'confirmation_required' => 'Safe mode is ON. Add confirm: true to the arguments to execute this destructive tool.',
             'ability_policy_denied' => 'This tool is withheld from the Abilities API (wp_cli and wp_write_file need Power mode; other tools must be in allowed_tools). Call it through the Cowboy MCP endpoint instead.',
-            'ability_invalid_permissions' => "The ability's permission check rejected the current user (Cowboy runs as the first administrator for API keys, or as the OAuth user).",
+            'ability_invalid_permissions' => "The ability's permission check rejected the current user (Cowboy runs as the administrator who created the API key, or who approved the browser sign-in).",
             'ability_missing' => 'Call cowboy_discover(category="abilities") to refresh the list of abilities.',
             default          => null,
         };
@@ -888,7 +939,7 @@ class Cowboy_MCP_Tools {
             ),
             self::tool(
                 'cowboy_run',
-                "Execute a WordPress tool by name with arguments. Use cowboy_discover first to find the right tool and its inputSchema.\n\nExamples:\n- cowboy_run(tool=\"wp_cli\", arguments={command: \"post list --format=json --posts_per_page=5\"})\n- cowboy_run(tool=\"wp_wordfence_update_settings\", arguments={settings: {maxFailures: 8}})\n- cowboy_run(tool=\"wp_get_hooks\", arguments={hook: \"init\"})",
+                "Execute a WordPress tool by name with arguments. Use cowboy_discover first to find the right tool and its inputSchema.\n\nExamples:\n- cowboy_run(tool=\"wp_list_posts\", arguments={per_page: 5})\n- cowboy_run(tool=\"wp_wordfence_update_settings\", arguments={settings: {loginSec_maxFailures: 8}, confirm: true})\n- cowboy_run(tool=\"wp_cli\", arguments={command: \"cache flush\", confirm: true})\n- cowboy_run(tool=\"wp_get_hooks\", arguments={hook: \"init\"})",
                 [
                     'tool' => [
                         'type'        => 'string',
@@ -1182,7 +1233,7 @@ class Cowboy_MCP_Tools {
         $workflow = 'This catalog lists every tool with a one-line description. To act: find the tool here, '
             . 'then call cowboy_run(tool, arguments). Call cowboy_discover(query|category) only when you need a '
             . "tool's full inputSchema or want to search by keyword. "
-            . "Example: cowboy_run(tool='wp_wordfence_update_settings', arguments={settings: {maxFailures: 8}})";
+            . "Example: cowboy_run(tool='wp_wordfence_update_settings', arguments={settings: {loginSec_maxFailures: 8}, confirm: true})";
 
         return [
             'tool_mode'  => 'gateway',
@@ -1458,10 +1509,14 @@ class Cowboy_MCP_Tools {
                 if ( $tool['inputSchema']['properties'] instanceof \stdClass ) {
                     $tool['inputSchema']['properties'] = [];
                 }
-                $tool['inputSchema']['properties']['dry_run'] = [
-                    'type'        => 'boolean',
-                    'description' => 'If true, preview what this tool would do without making changes.',
-                ];
+                // A tool that declares its own dry_run (wp_search_replace) keeps it: its handler
+                // treats a missing dry_run differently from the generic gate.
+                if ( ! isset( $tool['inputSchema']['properties']['dry_run'] ) ) {
+                    $tool['inputSchema']['properties']['dry_run'] = [
+                        'type'        => 'boolean',
+                        'description' => 'If true, preview what this tool would do without making changes. While the site\'s dry-run default is on, a call without this previews too, and dry_run: false runs it.',
+                    ];
+                }
             }
             if ( ! empty( $tool['annotations']['destructiveHint'] ) ) {
                 $tool['inputSchema']['properties']['confirm'] = [

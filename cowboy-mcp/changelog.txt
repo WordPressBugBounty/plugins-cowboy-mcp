@@ -3,6 +3,19 @@
 Full version history for Cowboy MCP. The readme.txt lists the most recent
 release; older entries are kept here.
 
+= 1.7.10 =
+* New: Cowboy Hub can connect to your site after an administrator approves it. Hub connections are on by default; turning them off under Settings > Cowboy MCP > Settings ends every Hub connection.
+* New: connection steps for Kimi Code, MiniMax Code and DeepSeek Harness.
+* New: a warning when another plugin runs its own AI sign-in on your site.
+* Improved: up-to-date connection steps for Opencode, Muse Code, Gemini CLI and OpenClaw.
+* Improved: a tidier console that also fits on a phone.
+* Improved: compatible with WordPress 7.2 and PHP 8.6.
+* Changed: on n8n cloud, browser sign-ins need your n8n address (such as yourname.app.n8n.cloud) under Settings > Connections > Additional allowed hosts. The update adds it for n8n cloud connections you already approved.
+* Changed: while an administrator has the approval screen open, your site fetches the Hub's public app description from hub.cowboymcp.com. See External services in the readme.
+* Fix: Wordfence IP blocks made by an agent now take effect. Re-block any address an agent blocked before this update.
+* Fix: various fixes to tools, browser sign-in and the console.
+* Security: hardening. Updating is recommended.
+
 = 1.7.9 =
 * Improved: Claude Code, Claude Desktop and Gemini CLI connect to local http sites with a one-click API key, since they can't use browser sign-in there.
 * Improved: connection steps updated for Claude's new Plugins page and ChatGPT's current steps. Claude Code now adds the site for every folder.

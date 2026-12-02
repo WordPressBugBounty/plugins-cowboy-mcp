@@ -455,7 +455,7 @@ class Cowboy_MCP_Admin {
             $scope = self::scope_from_post();
             if ( false === $scope ) {
                 add_settings_error( 'cowboy_mcp', 'scope_invalid', __( 'Select an access level before saving.', 'cowboy-mcp' ), 'error' );
-            } elseif ( class_exists( 'Cowboy_MCP_OAuth' ) && $cid !== '' && Cowboy_MCP_OAuth::update_connection_scope( $cid, $scope ) ) {
+            } elseif ( class_exists( 'Cowboy_MCP_OAuth' ) && $cid !== '' && Cowboy_MCP_OAuth::update_connection_scope( $cid, $scope, '1' === sanitize_text_field( wp_unslash( $_POST['cowboy_mcp_oauth_manage_settings'] ?? '' ) ) ) ) {
                 add_settings_error( 'cowboy_mcp', 'oauth_scope_updated', __( 'Connection scope updated. It takes effect on the connection\'s next request.', 'cowboy-mcp' ), 'success' );
             } else {
                 add_settings_error( 'cowboy_mcp', 'oauth_scope_update_failed', __( 'Could not update connection scope.', 'cowboy-mcp' ), 'error' );
@@ -530,6 +530,10 @@ class Cowboy_MCP_Admin {
                 'log_requests'  => ! empty( $_POST['cowboy_mcp_log_requests'] ),
                 'rate_limit'    => max( 10, (int) sanitize_text_field( wp_unslash( $_POST['cowboy_mcp_rate_limit'] ?? '' ) ) ),
                 'oauth_enabled' => ! empty( $_POST['cowboy_mcp_oauth_enabled'] ),
+                // The Hub switch carries a marker field; without it the row was not rendered, so keep the stored value.
+                'hub_connections' => isset( $_POST['cowboy_mcp_hub_connections_shown'] ) ? ! empty( $_POST['cowboy_mcp_hub_connections'] ) : ( $existing['hub_connections'] ?? true ),
+                // No field for this yet: carry it forward.
+                'dry_run_default' => $existing['dry_run_default'] ?? false,
                 'oauth_redirect_allowlist'   => ! empty( $_POST['cowboy_mcp_oauth_redirect_allowlist'] ),
                 'oauth_extra_redirect_hosts' => Cowboy_MCP_OAuth::sanitize_host_list( preg_split( '/[\s,]+/', sanitize_textarea_field( wp_unslash( $_POST['cowboy_mcp_oauth_extra_redirect_hosts'] ?? '' ) ) ) ?: [] ),
 
@@ -709,6 +713,27 @@ class Cowboy_MCP_Admin {
         return add_query_arg( $args, admin_url( 'options-general.php' ) );
     }
 
+    /**
+     * A stored DATETIME (the tables' CURRENT_TIMESTAMP, read as UTC like the retention prunes do)
+     * in words: "40 minutes ago" within a day, else a short date ("Nov 23, 2:35 am" this year,
+     * "Nov 23, 2025" before) in the site's time zone and time format. Callers keep the raw
+     * value in a title tooltip.
+     */
+    public static function when( string $mysql ): string {
+        $ts = strtotime( $mysql . ' UTC' );
+        if ( false === $ts ) {
+            return $mysql;
+        }
+        if ( abs( time() - $ts ) < DAY_IN_SECONDS ) {
+            /* translators: %s: human-readable time difference, e.g. "2 hours" */
+            return sprintf( __( '%s ago', 'cowboy-mcp' ), human_time_diff( $ts ) );
+        }
+        if ( wp_date( 'Y', $ts ) === wp_date( 'Y' ) ) {
+            return wp_date( 'M j', $ts ) . ', ' . wp_date( (string) get_option( 'time_format' ), $ts );
+        }
+        return wp_date( 'M j, Y', $ts );
+    }
+
     public static function render_page(): void {
         $settings   = get_option( 'cowboy_mcp_settings', [] );
         $active_tab = self::active_tab();
@@ -736,6 +761,12 @@ class Cowboy_MCP_Admin {
                 </nav>
             </header>
             <?php self::render_offbar( $settings ); ?>
+            <?php
+            // Core's common.js moves admin notices after the first .wp-header-end, falling
+            // back to the first `.wrap h1, .wrap h2`: without this marker that is the Hub
+            // banner's h2, and third-party notices land inside the banner.
+            ?>
+            <hr class="wp-header-end">
             <?php Cowboy_MCP_Hub_Promo::render_banner(); ?>
             <h1 class="screen-reader-text"><?php echo esc_html( $tabs[ $active_tab ] ); ?></h1>
             <div class="cmcp-body">

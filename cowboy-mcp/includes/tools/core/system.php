@@ -124,10 +124,25 @@ return [
                 'debug_mode'         => [ 'type' => 'boolean' ],
                 'memory_limit'       => [ 'type' => 'string' ],
                 'max_upload_size'    => [ 'type' => 'string' ],
+                'cowboy_mcp'         => [ 'type' => [ 'object', 'null' ], 'properties' => [
+                    'safe_mode' => [ 'type' => 'boolean' ], 'power_mode' => [ 'type' => 'boolean' ],
+                    'undo_journal' => [ 'type' => 'boolean' ], 'dry_run_default' => [ 'type' => 'boolean' ],
+                    'access_level' => [ 'type' => 'string', 'description' => 'The calling connection\'s level. Absent for a credential with no connection row, such as a personal key.' ],
+                ] ],
             ],
         ]),
 
-        Cowboy_MCP_Tools::tool( 'wp_cli', '[System] Execute a WP-CLI command on the server. Blocked commands: db drop, db reset, db import, db export, site empty, core download, eval, eval-file, config set, config create, shell, package install. In safe mode, only known-safe commands run without confirm: true. When auto-checkpointing is enabled, a DB checkpoint is taken automatically before mutating commands (response includes checkpoint_id); read commands (list/get/search/info/...) skip it.', [
+        Cowboy_MCP_Tools::tool( 'wp_server_hints', '[System] Get where this site runs on the server: WordPress folder, server hostname and address, and the PHP user. Read-only. Used to pre-fill server access forms.', [], [ 'title' => 'Server Hints', 'readOnlyHint' => true, 'destructiveHint' => false, 'idempotentHint' => true, 'openWorldHint' => false ], [
+            'type' => 'object',
+            'properties' => [
+                'wp_path'     => [ 'type' => 'string', 'description' => 'WordPress folder on the server (ABSPATH, no trailing slash)' ],
+                'hostname'    => [ 'type' => [ 'string', 'null' ], 'description' => 'Server hostname' ],
+                'server_addr' => [ 'type' => [ 'string', 'null' ], 'description' => 'Address the web server answered on' ],
+                'php_user'    => [ 'type' => [ 'string', 'null' ], 'description' => 'OS user PHP runs as' ],
+            ],
+        ]),
+
+        Cowboy_MCP_Tools::tool( 'wp_cli', '[System] Execute a WP-CLI command on the server. Blocked commands: db drop, db reset, db import, db export, site empty, core download, eval, eval-file, config set, config create, shell, package install. In safe mode every command, reads included, needs confirm: true. When auto-checkpointing is enabled, a DB checkpoint is taken automatically before mutating commands (response includes checkpoint_id); read commands (list/get/search/info/...) skip it.', [
             'command' => [ 'type' => 'string', 'description' => 'WP-CLI command without "wp" prefix (e.g. "cache flush", "rewrite flush", "plugin list")', 'required' => true ],
         ], [ 'title' => 'WP-CLI Command', 'readOnlyHint' => false, 'destructiveHint' => true, 'idempotentHint' => false, 'openWorldHint' => false ], [
             'type' => 'object',
@@ -142,7 +157,7 @@ return [
             'replace'   => [ 'type' => 'string',  'description' => 'Replacement text', 'required' => true ],
             'post_type' => [ 'type' => 'string',  'description' => 'Limit to post type', 'default' => 'any' ],
             'post_id'   => [ 'type' => 'integer', 'description' => 'Limit to a single post or page ID (combined with post_type when supplied)', 'minimum' => 1 ],
-            'dry_run'   => [ 'type' => 'boolean', 'description' => 'Preview without making changes', 'default' => true ],
+            'dry_run'   => [ 'type' => 'boolean', 'description' => 'Preview without making changes. Left out, the call previews unless confirm: true is sent; dry_run: false runs it.' ],
             'limit'     => [ 'type' => 'integer', 'description' => 'Max posts to update per call (default 1000)', 'default' => 1000 ],
             'allow_unfiltered_html' => [ 'type' => 'boolean', 'description' => 'Permit a replacement that adds script-capable markup (script/iframe/style tags, inline event handlers, javascript: URLs) to post content. Off by default: that markup runs for every visitor and admin who views the post.', 'default' => false ],
         ], [ 'title' => 'Search and Replace', 'readOnlyHint' => false, 'destructiveHint' => true, 'idempotentHint' => false, 'openWorldHint' => false ]),
@@ -178,6 +193,30 @@ return [
                 'debug_mode'         => defined( 'WP_DEBUG' ) && WP_DEBUG,
                 'memory_limit'       => WP_MEMORY_LIMIT,
                 'max_upload_size'    => size_format( wp_max_upload_size() ),
+                // Guarded: right after a WP-CLI update the web server can briefly run the old loader, which does
+                // not load mcp-settings.php yet (seen 2026-11-28, ~3 s of fatals).
+                'cowboy_mcp'         => function_exists( 'cowboy_mcp_guardrails' ) ? cowboy_mcp_guardrails() : null,
+            ];
+        },
+
+        'wp_server_hints' => function ( array $a = [] ): array {
+            $hostname = gethostname();
+
+            $php_user = null;
+            if ( function_exists( 'posix_geteuid' ) && function_exists( 'posix_getpwuid' ) ) {
+                $pw = posix_getpwuid( posix_geteuid() );
+                if ( is_array( $pw ) && isset( $pw['name'] ) && is_string( $pw['name'] ) && '' !== $pw['name'] ) {
+                    $php_user = $pw['name'];
+                }
+            }
+
+            $addr = isset( $_SERVER['SERVER_ADDR'] ) && is_string( $_SERVER['SERVER_ADDR'] ) ? sanitize_text_field( wp_unslash( $_SERVER['SERVER_ADDR'] ) ) : '';
+
+            return [
+                'wp_path'     => untrailingslashit( ABSPATH ),
+                'hostname'    => is_string( $hostname ) && '' !== $hostname ? $hostname : null,
+                'server_addr' => '' !== $addr ? $addr : null,
+                'php_user'    => $php_user,
             ];
         },
 
@@ -248,7 +287,8 @@ return [
 
             $search  = $a['search'];
             $replace = $a['replace'];
-            $dry_run = $a['dry_run'] ?? true;
+            // Left out, dry_run previews unless the caller confirmed (safe mode's "resend with confirm: true").
+            $dry_run = (bool) ( $a['dry_run'] ?? empty( $a['confirm'] ) );
 
             $where_sql = cowboy_mcp_search_replace_where( $a );
 
@@ -331,6 +371,9 @@ return [
                 'dry_run'        => $dry_run,
                 'executed'       => ! $dry_run,
             ];
+            if ( $dry_run ) {
+                $response['note'] = 'Preview only, nothing changed. Resend with dry_run: false (and confirm: true while safe mode is on) to apply it.';
+            }
             if ( $plan !== null ) {
                 $response = [ 'post_id' => $plan['post_id'] ] + $response;
                 $response['matched_occurrences'] = $plan['matched_occurrences'];
